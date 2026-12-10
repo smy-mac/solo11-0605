@@ -15,6 +15,27 @@ from ranked_multiset_pages.service import receive, send
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = sys.executable or (os.readlink('/proc/self/exe') if sys.platform == 'linux' else 'python3')
 
+# Formal measurement cage: 2 CPUs, 2048 MiB, 128 PIDs (the cgroup quota when
+# available; the rlimit/affinity equivalent otherwise).
+CAGE = dict(cpus=2, memory_bytes=2048 << 20, pids=128)
+
+
+def cage_preexec(cage=CAGE):
+    """Best-effort unprivileged equivalent of the cgroup CPU quota.
+
+    CPU affinity pins the service to two cores. Memory and PID cannot be fenced
+    without a delegated cgroup (RLIMIT_AS counts mapped address space and breaks
+    threaded Python; RLIMIT_NPROC is per-UID, not per-process), so callers verify
+    the measured RSS against the memory budget and rely on the protocol's own
+    8-connection / 2-writer bounds for process count.
+    """
+    def limit():
+        try:
+            os.sched_setaffinity(0, set(range(cage['cpus'])))
+        except OSError:
+            pass
+    return limit
+
 
 def dump(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'))
@@ -57,7 +78,7 @@ class Peer:
 
 
 class Service:
-    def __init__(self, home, data, phase=None, *, storage_only=False):
+    def __init__(self, home, data, phase=None, *, storage_only=False, preexec_fn=None):
         self.home = Path(home)
         self.home.mkdir()
         self.out = self.home/'stdout'
@@ -71,7 +92,8 @@ class Service:
             args += ['ranked_multiset_pages', 'serve', '--dir', str(data), '--port', '0']
         self.args = args
         with self.out.open('wb') as out, self.err.open('wb') as err:
-            self.proc = subprocess.Popen(args, cwd=ROOT, stdout=out, stderr=err)
+            self.proc = subprocess.Popen(args, cwd=ROOT, stdout=out, stderr=err,
+                                         preexec_fn=preexec_fn)
         self.rss = None
         self.status = None
 
@@ -121,8 +143,9 @@ class Service:
 
 
 @contextlib.contextmanager
-def service(home, data, phase=None, *, storage_only=False):
-    process = Service(home, data, phase, storage_only=storage_only)
+def service(home, data, phase=None, *, storage_only=False, preexec_fn=None):
+    process = Service(home, data, phase, storage_only=storage_only,
+                      preexec_fn=preexec_fn)
     try:
         yield process
     finally:

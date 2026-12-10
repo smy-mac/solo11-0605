@@ -236,6 +236,8 @@ def serve(directory, port, *, engine_options=None):
                                     out = engine.release(owner, req.get('handle'))
                                 elif op == 'status':
                                     out = engine.status()
+                                elif op == 'journal':
+                                    out = engine.journal(req, deadline=deadline)
                                 elif op in ('rank', 'select', 'neighbors', 'scan'):
                                     out = engine.read(owner, op, req, deadline=deadline)
                                 else:

@@ -79,7 +79,8 @@ class ServiceTests(unittest.TestCase):
                         self.assertEqual((data/f'g{generation}.wal').stat().st_size, status['wal_end'])
                         self.assertEqual((data/f'g{generation}.pages').stat().st_size, status['page_end'])
                         self.assertFalse((data/'ROOT.tmp').exists())
-                        self.assertEqual(len(list(data.iterdir())), 3)
+                        self.assertFalse((data/'BATCH.tmp').exists())
+                        self.assertEqual(len(list(data.iterdir())), 4)
                         if not durable:
                             self.assertEqual((status['wal_end'], status['page_end']), (old['wal_end'], old['page_end']))
                         if durable and not compact:
@@ -273,6 +274,8 @@ class ServiceTests(unittest.TestCase):
         (self.data/'ROOT').write_bytes(Root(1, LIMIT, 0, 0, len(log)).encode())
         (self.data/'g1.pages').touch()
         (self.data/'g1.wal').write_bytes(log)
+        from ranked_multiset_pages.store import journal_encode
+        (self.data/'BATCH').write_bytes(journal_encode(()))
         with service(self.home/'last', self.data) as process:
             with Peer(process.ready()) as peer:
                 before = peer.call('status')

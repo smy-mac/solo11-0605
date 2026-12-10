@@ -79,6 +79,8 @@ def run(directory, home, hook):
                         output = engine.release(owner, req.get('handle'))
                     elif op == 'status':
                         output = engine.status()
+                    elif op == 'journal':
+                        output = engine.journal(req)
                     elif op == 'disconnect':
                         engine.disconnect(owner)
                         with owner_lock:

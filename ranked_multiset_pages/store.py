@@ -1,5 +1,5 @@
 """Durable generations, root publication and view lifetimes."""
-from collections import Counter, OrderedDict
+from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
@@ -18,8 +18,13 @@ from .tree import Corrupt, Edit, Error, LIMIT, MAX, MIN, Page, SIZE, deadline_ch
 ROOT = struct.Struct('<4s5Q')
 FRAME = struct.Struct('<4s6Q32sB')
 DELTA = struct.Struct('<qq')
+JHEAD = struct.Struct('<4s')
+JREC = struct.Struct('<QI')
+JOURNAL_KEEP = 8
 MAX_FRAME = FRAME.size + 32 * DELTA.size + 32
 NAME = re.compile(r'g([1-9][0-9]{0,18})\.(pages|wal)')
+BATCH_NAME = 'BATCH'
+BATCH_TMP = 'BATCH.tmp'
 
 
 class Unknown(Error):
@@ -49,6 +54,41 @@ def frame(before, after, start, data, root, changes):
                       root, digest(data), len(changes))
     body += b''.join(DELTA.pack(*row) for row in changes)
     return body + digest(body)
+
+
+def journal_record(version, changes):
+    return JREC.pack(version, len(changes)) + b''.join(DELTA.pack(*row) for row in changes)
+
+
+def journal_encode(records):
+    body = JHEAD.pack(b'RMJ1') + b''.join(journal_record(version, changes)
+                                          for version, changes in records)
+    return body + digest(body)
+
+
+def journal_decode(raw):
+    if len(raw) < JHEAD.size + 32 or digest(raw[:-32]) != raw[-32:]:
+        raise Corrupt('journal_checksum')
+    if JHEAD.unpack(raw[:JHEAD.size]) != (b'RMJ1',):
+        raise Corrupt('journal_header')
+    records, pos = [], JHEAD.size
+    while pos < len(raw)-32:
+        if pos + JREC.size > len(raw)-32:
+            raise Corrupt('journal_record')
+        version, count = JREC.unpack_from(raw, pos)
+        end = pos + JREC.size + count*DELTA.size
+        if not 1 <= count <= 32 or end > len(raw)-32 or version < 1:
+            raise Corrupt('journal_record')
+        changes = list(DELTA.iter_unpack(raw[pos+JREC.size:end]))
+        records.append((version, changes))
+        pos = end
+    if pos != len(raw)-32:
+        raise Corrupt('journal_record')
+    if len(records) > JOURNAL_KEEP:
+        raise Corrupt('journal_window')
+    if records and any(b[0] != a[0]+1 for a, b in zip(records, records[1:])):
+        raise Corrupt('journal_chain')
+    return records
 
 
 def append(file, data):
@@ -86,6 +126,8 @@ class Engine:
         self.token_prefix = uuid.uuid4().hex
         self.next_token = 0
         self.files = {}
+        self.batch_ring = deque(maxlen=JOURNAL_KEEP)
+        self.bytes_peak = 0
         self.stats = Counter(dict(splits=0, merges=0, borrows=0, root_shrinks=0))
         self.reclaimed = 0
         self.failed = False
@@ -113,7 +155,8 @@ class Engine:
                 match = NAME.fullmatch(entry.name)
                 if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
                         (match and int(match[1]) > LIMIT) or
-                        (entry.name not in ('ROOT', 'ROOT.tmp') and not match)):
+                        (entry.name not in ('ROOT', 'ROOT.tmp', BATCH_NAME, BATCH_TMP)
+                         and not match)):
                     raise Corrupt('unexpected_entry')
                 entries[entry.name] = info.st_size
         if sum(entries.values()) > self.capacity:
@@ -126,7 +169,10 @@ class Engine:
             root = Root(1, 0, 0, 0, FRAME.size + 32)
             self._budget(root, b'', bytes(root.wal), True, self.capacity)
             self._commit(root, b'', frame(0, 0, 1, b'', 0, ()), True, False)
+            self.batch_ring = deque(maxlen=JOURNAL_KEEP)
+            self._write_journal()
             self.root, self.total, self.keys, self.height = root, 0, 0, 0
+            self.bytes_peak = self._directory_bytes()
             return
         if entries.get('ROOT') != ROOT.size+32:
             raise Corrupt('missing_or_short_root')
@@ -155,6 +201,7 @@ class Engine:
 
         with wal.open('rb') as log:
             version, end, page = None, 0, 0
+            wal_batches = []
             while log.tell() < root.wal:
                 remaining = root.wal - log.tell()
                 header = log.read(FRAME.size)
@@ -175,6 +222,8 @@ class Engine:
                       or any(delta == 0 for _, delta in DELTA.iter_unpack(payload[:-32]))
                       or (stop > start and page != stop-1)):
                     raise Corrupt('wal_chain')
+                if count:
+                    wal_batches.append((after, list(DELTA.iter_unpack(payload[:-32]))))
                 checksum = hashlib.sha256()
                 appended = {}
                 for number in range(start, stop):
@@ -234,27 +283,97 @@ class Engine:
                 with path.open('r+b', buffering=0) as file:
                     file.truncate(size)
                     os.fsync(file.fileno())
-        keep = {'ROOT', pages.name, wal.name}
+        if BATCH_TMP in entries:
+            (self.path/BATCH_TMP).unlink()
+            entries.pop(BATCH_TMP)
+        stored = None
+        if BATCH_NAME in entries:
+            stored = journal_decode((self.path/BATCH_NAME).read_bytes())
+        self.batch_ring = self._reconcile_journal(stored, wal_batches, root.version)
+        self._write_journal()
+        keep = {'ROOT', BATCH_NAME, pages.name, wal.name}
         for name in entries.keys() - keep:
             (self.path/name).unlink()
             self.reclaimed += entries[name]
         os.fsync(self.dirfd)
         self.root, self.total, self.keys, self.height = root, total, keys, height
+        self.bytes_peak = self._directory_bytes()
+
+    def _reconcile_journal(self, stored, wal_batches, current_version):
+        """Rebuild the eight-batch window, cross-checking durable journal and WAL records."""
+        wal = dict(wal_batches[-JOURNAL_KEEP:])
+        if stored is None:
+            return deque(wal_batches[-JOURNAL_KEEP:], maxlen=JOURNAL_KEEP)
+        ring = deque(maxlen=JOURNAL_KEEP)
+        stale = False
+        for version, changes in stored:
+            if version in wal and wal[version] != changes:
+                raise Corrupt('journal_binding')
+            if ring and version != ring[-1][0]+1:
+                stale = True
+                break
+            ring.append((version, changes))
+        if not ring or ring[-1][0] != current_version:
+            stale = True
+        if stale:
+            # Stale or ahead-of-ROOT journal (a crash between journal and ROOT
+            # publication, or a pre-journal directory): rebuild from the WAL.
+            expected = wal_batches[-JOURNAL_KEEP:]
+            if expected and expected[-1][0] != current_version:
+                raise Corrupt('journal_gap')
+            ring = deque(expected, maxlen=JOURNAL_KEEP)
+        for version, changes in ring:
+            if wal.get(version, changes) != changes:
+                raise Corrupt('journal_binding')
+        return ring
+
+    def _write_journal(self):
+        temp = self.path/BATCH_TMP
+        try:
+            with temp.open('xb', buffering=0) as file:
+                append(file, journal_encode(list(self.batch_ring)))
+                os.fsync(file.fileno())
+            self._sample_bytes()
+            os.replace(temp, self.path/BATCH_NAME)
+            os.fsync(self.dirfd)
+            self._sample_bytes()
+        except BaseException as exc:
+            with self.state:
+                self.failed = True
+            raise Unknown('result_unknown') from exc
+
+    def _directory_bytes(self):
+        total = 0
+        with os.scandir(self.path) as listing:
+            for entry in listing:
+                total += entry.stat(follow_symlinks=False).st_size
+        return total
+
+    def _sample_bytes(self):
+        total = self._directory_bytes()
+        if total > self.bytes_peak:
+            self.bytes_peak = total
+        return total
 
     def _paths(self, generation):
         return self.path/f'g{generation}.pages', self.path/f'g{generation}.wal'
 
-    def _budget(self, root, data, log, new, limit):
+    def _budget(self, root, data, log, new, limit, journal_bytes=0):
         entries = self._inventory()
-        names = ['ROOT.tmp', *(p.name for p in self._paths(root.generation))]
+        names = ['ROOT.tmp', BATCH_NAME, BATCH_TMP,
+                 *(p.name for p in self._paths(root.generation))]
         if not entries:
             names.append('ROOT')
-        if len(set(entries).union(names)) > 48 or sum(entries.values())+len(data)+len(log)+len(root.encode()) > limit:
+        # The existing BATCH stays until BATCH.tmp replaces it, so charge the
+        # replacement size as an additional coexistence cost.
+        overhead = len(root.encode()) + (journal_bytes if BATCH_NAME in entries else 0)
+        if (len(set(entries).union(names)) > 48
+                or sum(entries.values())+len(data)+len(log)+overhead > limit):
             raise Error('quota')
         if new and any(p.name in entries for p in self._paths(root.generation)):
             raise Error('generation_exists')
 
-    def _commit(self, root, data, log, new, eligible):
+    def _commit(self, root, data, log, new, eligible, journal_records=None):
         pages, wal = self._paths(root.generation)
         phase = 'compact' if new else 'apply'
         try:
@@ -270,17 +389,34 @@ class Engine:
             with pages.open('xb' if new else 'ab', buffering=0) as file:
                 append(file, data)
                 os.fsync(file.fileno())
+            # New pages and any retained old generation coexist here.
+            self._sample_bytes()
             if new:
                 os.fsync(self.dirfd)
                 self.files[root.generation] = os.open(pages, os.O_RDONLY)
+            if eligible:
+                self.hook(phase+'_before_root')
+            # The durable batch window lands before ROOT so an increment can
+            # never outlive, or lag, the committed set it describes.
+            if journal_records is not None:
+                batch_tmp = self.path/BATCH_TMP
+                with batch_tmp.open('xb', buffering=0) as file:
+                    append(file, journal_encode(journal_records))
+                    os.fsync(file.fileno())
+                # The stale BATCH and its replacement briefly coexist.
+                self._sample_bytes()
+                os.replace(batch_tmp, self.path/BATCH_NAME)
+                os.fsync(self.dirfd)
+                self._sample_bytes()
             temp = self.path/'ROOT.tmp'
             with temp.open('xb', buffering=0) as file:
                 append(file, root.encode())
                 os.fsync(file.fileno())
-            if eligible:
-                self.hook(phase+'_before_root')
+            # ROOT.tmp coexists with every managed data file until the rename.
+            self._sample_bytes()
             os.replace(temp, self.path/'ROOT')
             os.fsync(self.dirfd)
+            self._sample_bytes()
             if eligible:
                 self.hook(phase+'_durable')
         except BaseException as exc:
@@ -351,9 +487,13 @@ class Engine:
             page, data = edit.materialize(number, old.end+1)
             log = frame(expected, expected+1, old.end+1, data, page, rows)
             root = Root(old.generation, expected+1, page, old.end+len(data)//SIZE, old.wal+len(log))
-            self._budget(root, data, log, False, self.waterline)
+            with self.state:
+                self.batch_ring.append((root.version, rows))
+                journal_records = list(self.batch_ring)
+            journal_bytes = len(journal_encode(journal_records))
+            self._budget(root, data, log, False, self.waterline, journal_bytes)
             deadline_check(deadline)
-            self._commit(root, data, log, False, True)
+            self._commit(root, data, log, False, True, journal_records)
             self._publish(root, total, keys, height, edit.changes)
             return dict(version=root.version, total=total)
 
@@ -457,6 +597,30 @@ class Engine:
             deadline_check(deadline)
             return dict(out, version=root.version, **metrics)
 
+    def journal(self, request, *, deadline=float('inf')):
+        cursor = integer(request.get('after'), 0)
+        page_size = integer(request.get('limit'), 1, JOURNAL_KEEP)
+        with self.state:
+            self._check()
+            deadline_check(deadline)
+            root = self.root
+            ring = list(self.batch_ring)
+            latest = root.version
+            # A cursor at the oldest window version is still servable: every
+            # later batch is present. Only strictly older cursors need resync.
+            resume_from = ring[0][0]-1 if ring else latest
+        if cursor > latest:
+            raise Error('future_version')
+        if cursor < resume_from:
+            # The durable window cannot rebuild this history; demand a full resync.
+            return dict(resync=True, resume_from=resume_from, latest_version=latest,
+                        batches=[], has_more=False)
+        batches = [dict(version=version, changes=[list(row) for row in changes])
+                   for version, changes in ring if cursor < version <= latest]
+        page = batches[:page_size]
+        return dict(resync=False, resume_from=resume_from, latest_version=latest,
+                    batches=page, has_more=len(batches) > len(page))
+
     def _collect(self):
         with self.state:
             self._expire()
@@ -481,6 +645,7 @@ class Engine:
             raise Unknown('result_unknown') from exc
         with self.state:
             self.reclaimed += reclaimed
+            self._sample_bytes()
 
     def maintain(self):
         if self.writer.acquire(blocking=False):
@@ -495,9 +660,11 @@ class Engine:
             self._check()
             self._expire()
             root = self.root
+            resume_from = self.batch_ring[0][0]-1 if self.batch_ring else root.version
             out = dict(version=root.version, generation=root.generation, height=self.height,
                        total=self.total, keys=self.keys, pinned=len(self.views),
                        reclaimed_bytes=self.reclaimed, page_end=root.end*SIZE, wal_end=root.wal,
+                       resume_from=resume_from, bytes_peak=self.bytes_peak,
                        **self.stats)
         sizes = {}
         for index, path in enumerate(self.path.iterdir()):
@@ -508,7 +675,7 @@ class Engine:
             except FileNotFoundError:
                 continue
         out['bytes'] = sum(sizes.values())
-        current = {'ROOT', *(p.name for p in self._paths(root.generation))}
+        current = {'ROOT', BATCH_NAME, BATCH_TMP, *(p.name for p in self._paths(root.generation))}
         out['pending_bytes'] = sum(size for name, size in sizes.items() if name not in current)
         return out
 
