@@ -79,7 +79,8 @@ class ServiceTests(unittest.TestCase):
                         self.assertEqual((data/f'g{generation}.wal').stat().st_size, status['wal_end'])
                         self.assertEqual((data/f'g{generation}.pages').stat().st_size, status['page_end'])
                         self.assertFalse((data/'ROOT.tmp').exists())
-                        self.assertEqual(len(list(data.iterdir())), 3)
+                        self.assertEqual({p.name for p in data.iterdir()},
+                                         {'ROOT', f'g{generation}.pages', f'g{generation}.wal', 'UNDO'})
                         if not durable:
                             self.assertEqual((status['wal_end'], status['page_end']), (old['wal_end'], old['page_end']))
                         if durable and not compact:

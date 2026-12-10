@@ -71,6 +71,8 @@ def run(directory, home, hook):
                     op = req['op']
                     if op == 'apply':
                         output = engine.apply(req.get('expected'), req.get('changes'))
+                    elif op == 'undo':
+                        output = engine.undo(req.get('expected'), req.get('target'))
                     elif op == 'compact':
                         output = engine.compact()
                     elif op == 'pin':

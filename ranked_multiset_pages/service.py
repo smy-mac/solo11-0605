@@ -145,6 +145,8 @@ class Writer(threading.Thread):
                 req = job.request
                 if req['op'] == 'apply':
                     out = self.engine.apply(req.get('expected'), req.get('changes'), deadline=job.response_until)
+                elif req['op'] == 'undo':
+                    out = self.engine.undo(req.get('expected'), req.get('target'), deadline=job.response_until)
                 else:
                     out = self.engine.compact(deadline=job.response_until)
                 job.result = dict(ok=True, **out)
@@ -223,7 +225,7 @@ def serve(directory, port, *, engine_options=None):
                         return
                     try:
                         op = req.get('op')
-                        if op in ('apply', 'compact'):
+                        if op in ('apply', 'compact', 'undo'):
                             answer = writer.submit(req)
                         else:
                             deadline = time.monotonic()+5

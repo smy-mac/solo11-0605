@@ -31,7 +31,7 @@ def client(port):
             except Error as exc:
                 answer = error(exc)
             except (OSError, EOFError):
-                print(json.dumps(error('result_unknown' if request.get('op') in ('apply', 'compact')
+                print(json.dumps(error('result_unknown' if request.get('op') in ('apply', 'compact', 'undo')
                                        else 'connection_lost')), flush=True)
                 return 1
             print(json.dumps(answer), flush=True)

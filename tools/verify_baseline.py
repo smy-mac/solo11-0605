@@ -13,6 +13,7 @@ import py_compile
 import signal
 import socket
 import statistics
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -113,6 +114,41 @@ def loopback_probe():
     return dict(passed=True)
 
 
+def undo_acceptance(home):
+    """Run the seed-20831 undo acceptance tool as a real subprocess."""
+    command = [sys.executable, '-B', str(ROOT / 'tools' / 'verify_undo.py'),
+               str(Path(home) / 'undo')]
+    try:
+        finished = subprocess.run(command, cwd=str(ROOT), stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, timeout=420)
+    except subprocess.TimeoutExpired as exc:
+        return dict(passed=False, error='undo verifier timeout',
+                    stdout=(exc.stdout or b'').decode('utf-8', 'replace')[-4000:],
+                    stderr=(exc.stderr or b'').decode('utf-8', 'replace')[-4000:])
+    stdout = finished.stdout.decode('utf-8', 'replace')
+    stderr = finished.stderr.decode('utf-8', 'replace')
+    report = None
+    for line in reversed(stdout.splitlines()):
+        line = line.strip()
+        if line.startswith('{'):
+            try:
+                report = json.loads(line)
+                break
+            except json.JSONDecodeError:
+                continue
+    summary = None
+    if report is not None:
+        summary = dict(passed=report.get('passed'), root=report.get('root'),
+                       byte_limit=report.get('byte_limit'),
+                       peaks=[r.get('peak_bytes') for r in report.get('rounds', [])],
+                       round_passed=[r.get('passed') for r in report.get('rounds', [])],
+                       overlap=report.get('overlap'), sigkill=report.get('sigkill'),
+                       environment=report.get('environment'))
+    return dict(returncode=finished.returncode, report=summary,
+                passed=bool(report and report.get('passed') and finished.returncode == 0),
+                stderr_tail=stderr[-4000:], stdout_tail=stdout[-2000:])
+
+
 def suite_deadline(*_):
     raise KeyboardInterrupt('baseline wall-clock deadline exceeded')
 
@@ -148,12 +184,18 @@ def main():
             if report['logs']['unittest']['interrupted']:
                 raise KeyboardInterrupt('correctness suite interrupted')
             report['tests'] = result
-            check('normal queries, concurrent writes, limits, corruption preservation and SIGKILL recovery',
+            check('normal queries, concurrent writes, limits, corruption preservation, '
+                  'SIGKILL recovery and undo regression suite',
                   result and result['passed'])
             report['rounds'] = []
             trials(home/'tcp', spec, report['rounds'])
             report['measurements'] = metrics(report['rounds'])
             check('mixed IPv4 oracle, reclamation and wait4 RSS', bool(report['measurements']))
+            undo = undo_acceptance(home)
+            report['undo_acceptance'] = undo
+            check('seed-20831 durable undo acceptance: warmup+3 formal 4MiB-byte rounds, '
+                  'oracle scans/boundaries, deadlines, v81 overlap and both SIGKILL branches',
+                  undo['passed'])
             if not probe['passed']:
                 runs = []
                 report['supplemental'] = dict(transport='test-only file mailbox to real engine subprocess',

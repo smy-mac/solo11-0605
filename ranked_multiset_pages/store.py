@@ -14,6 +14,7 @@ import time
 import uuid
 
 from .tree import Corrupt, Edit, Error, LIMIT, MAX, MIN, Page, SIZE, deadline_check, decode, encode, integer, query
+from .undo import UndoLog
 
 ROOT = struct.Struct('<4s5Q')
 FRAME = struct.Struct('<4s6Q32sB')
@@ -88,6 +89,8 @@ class Engine:
         self.files = {}
         self.stats = Counter(dict(splits=0, merges=0, borrows=0, root_shrinks=0))
         self.reclaimed = 0
+        self.undo_chain = []
+        self.undo_log = None
         self.failed = False
         self.closed = False
         self.dirfd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
@@ -97,11 +100,26 @@ class Engine:
             except BlockingIOError as exc:
                 raise Error('busy') from exc
             self._recover()
+            self._init_undo()
         except BaseException:
             for fd in self.files.values():
                 os.close(fd)
             os.close(self.dirfd)
             raise
+
+    def _init_undo(self):
+        """Load the undo window and normalize the journal to a checkpoint."""
+        log = UndoLog(self.path)
+        chain = log.load_window(self.root.version)
+        # A coherent suffix must end at the authoritative version unless the
+        # window was explicitly reset at that version (empty chain).
+        if chain and chain[-1][1] != self.root.version:
+            chain = []
+        self.undo_chain = chain
+        self.undo_log = log
+        # Rewrite stale/ahead/duplicate records left by crashed attempts so
+        # the durable journal always matches the recovered authoritative root.
+        log.write_checkpoint(self.root.version, self.undo_chain)
 
     def _inventory(self):
         entries = {}
@@ -113,7 +131,7 @@ class Engine:
                 match = NAME.fullmatch(entry.name)
                 if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
                         (match and int(match[1]) > LIMIT) or
-                        (entry.name not in ('ROOT', 'ROOT.tmp') and not match)):
+                        (entry.name not in ('ROOT', 'ROOT.tmp', 'UNDO', 'UNDO.tmp') and not match)):
                     raise Corrupt('unexpected_entry')
                 entries[entry.name] = info.st_size
         if sum(entries.values()) > self.capacity:
@@ -234,7 +252,7 @@ class Engine:
                 with path.open('r+b', buffering=0) as file:
                     file.truncate(size)
                     os.fsync(file.fileno())
-        keep = {'ROOT', pages.name, wal.name}
+        keep = {'ROOT', pages.name, wal.name, 'UNDO'}
         for name in entries.keys() - keep:
             (self.path/name).unlink()
             self.reclaimed += entries[name]
@@ -254,9 +272,9 @@ class Engine:
         if new and any(p.name in entries for p in self._paths(root.generation)):
             raise Error('generation_exists')
 
-    def _commit(self, root, data, log, new, eligible):
+    def _commit(self, root, data, log, new, eligible, phase=None):
         pages, wal = self._paths(root.generation)
-        phase = 'compact' if new else 'apply'
+        phase = phase or ('compact' if new else 'apply')
         try:
             with wal.open('xb' if new else 'ab', buffering=0) as file:
                 if eligible and not new:
@@ -353,8 +371,16 @@ class Engine:
             root = Root(old.generation, expected+1, page, old.end+len(data)//SIZE, old.wal+len(log))
             self._budget(root, data, log, False, self.waterline)
             deadline_check(deadline)
+            # The window record is durable before ROOT publication; recovery
+            # reconciles it against the authoritative version on restart.
+            self.undo_log.append_commit(expected, expected+1, rows)
             self._commit(root, data, log, False, True)
             self._publish(root, total, keys, height, edit.changes)
+            chain = [*self.undo_chain, (expected, expected+1, tuple(rows))]
+            if len(chain) > 8:
+                chain = chain[-8:]
+            self.undo_chain = chain
+            self.undo_log.maybe_checkpoint(chain, root.version)
             return dict(version=root.version, total=total)
 
     def compact(self, *, deadline=float('inf')):
@@ -388,6 +414,89 @@ class Engine:
             self._publish(root, self.total, self.keys, self.height)
             self._collect()
             return dict(version=root.version, generation=root.generation)
+
+    def undo(self, expected, target, *, deadline=float('inf')):
+        """Restore the multiset to the content of ``target``.
+
+        ``expected`` must equal the current logical version.  ``target`` must
+        be an older version reachable through the sliding window of at most
+        eight ordinary commits.  The restored tree is published as a new
+        generation through the same durable sequence as compaction; the new
+        logical version is ``expected + 1`` and the undo window resets.
+        """
+        expected = integer(expected, 0)
+        if type(target) is not int or not 0 <= target <= LIMIT:
+            raise Error('invalid_version')
+        with self.writer:
+            self._check()
+            deadline_check(deadline)
+            old = self.root
+            if expected != old.version:
+                raise Error('version_conflict')
+            if target >= old.version:
+                raise Error('invalid_target')
+            chain = self.undo_chain
+            # Reachable targets are every version from the oldest retained
+            # commit's before-version up to current-1.  Eight retained commits
+            # therefore make exactly eight ordinary commits reversible.
+            if not chain or target < chain[0][0]:
+                raise Error('undo_expired')
+            chosen = [entry for entry in chain if entry[0] >= target]
+            if not chosen or chosen[0][0] != target:
+                raise Error('undo_expired')
+
+            # Aggregate the net inverse delta per key.  One row per key keeps
+            # every intermediate count at the non-negative target count.
+            inverse = {}
+            for _before, _after, rows in chosen:
+                for key, delta in rows:
+                    inverse[key] = inverse.get(key, 0) - delta
+            inv_rows = sorted((key, delta) for key, delta in inverse.items() if delta)
+
+            edit = Edit(lambda number: self._read(old.generation, number))
+            number, total, keys = old.page, self.total, self.keys
+            for key, delta in inv_rows:
+                deadline_check(deadline)
+                number, total, keys = edit.update(number, key, delta, total, keys)
+            if keys > self.key_limit:
+                raise Error('key_limit')
+            height = edit.read(number).level + 1 if number else 0
+
+            # Publish the restored content as a complete reachable snapshot in
+            # a fresh generation (same boundary/validation story as compact).
+            output = []
+
+            def copy_ref(ref):
+                if len(output) >= 1024:
+                    raise Error('compact_workspace')
+                deadline_check(deadline)
+                node = edit.read(ref) if ref < 0 else self._read(old.generation, ref)
+                if node.level:
+                    node = Page(node.level, tuple((key, copy_ref(child), weight)
+                                                  for key, child, weight in node.items))
+                new = len(output) + 1
+                output.append(encode(new, node))
+                return new
+
+            page = copy_ref(number) if number else 0
+            data = b''.join(output)
+            new_version = old.version + 1
+            if new_version > LIMIT or old.generation == LIMIT:
+                raise Error('version_exhausted')
+            log = frame(new_version, new_version, 1, data, page, ())
+            root = Root(old.generation + 1, new_version, page, len(output), len(log))
+            self._budget(root, data, log, True, self.capacity)
+            deadline_check(deadline)
+            # The reset marker is durable before ROOT switches; recovery honours
+            # it only once the authoritative root reaches new_version.
+            self.undo_log.append_reset(new_version)
+            self._commit(root, data, log, True, True, phase='undo')
+            self._publish(root, total, keys, height, edit.changes)
+            self.undo_chain = []
+            self.undo_log.write_checkpoint(root.version, [])
+            self._collect()
+            return dict(version=root.version, total=total, target=target,
+                        commits=len(chosen), changed=len(inv_rows))
 
     def _expire(self):
         now = time.monotonic()
@@ -495,9 +604,13 @@ class Engine:
             self._check()
             self._expire()
             root = self.root
+            chain = self.undo_chain
             out = dict(version=root.version, generation=root.generation, height=self.height,
                        total=self.total, keys=self.keys, pinned=len(self.views),
                        reclaimed_bytes=self.reclaimed, page_end=root.end*SIZE, wal_end=root.wal,
+                       undo_commits=len(chain),
+                       undo_oldest=chain[0][0] if chain else root.version,
+                       undo_limit=8,
                        **self.stats)
         sizes = {}
         for index, path in enumerate(self.path.iterdir()):
@@ -508,7 +621,7 @@ class Engine:
             except FileNotFoundError:
                 continue
         out['bytes'] = sum(sizes.values())
-        current = {'ROOT', *(p.name for p in self._paths(root.generation))}
+        current = {'ROOT', 'UNDO', *(p.name for p in self._paths(root.generation))}
         out['pending_bytes'] = sum(size for name, size in sizes.items() if name not in current)
         return out
 
