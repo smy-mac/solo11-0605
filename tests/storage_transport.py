@@ -73,6 +73,8 @@ def run(directory, home, hook):
                         output = engine.apply(req.get('expected'), req.get('changes'))
                     elif op == 'compact':
                         output = engine.compact()
+                    elif op == 'backup':
+                        output = engine.backup(req.get('target'))
                     elif op == 'pin':
                         output = engine.pin(owner)
                     elif op == 'release':

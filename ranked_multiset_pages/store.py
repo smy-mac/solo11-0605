@@ -7,6 +7,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import struct
 import threading
@@ -56,6 +57,14 @@ def append(file, data):
         raise OSError('short write')
 
 
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class Engine:
     def __init__(self, directory, *, key_limit=8192, capacity=128 << 20, waterline=64 << 20,
                  view_seconds=120, hook=None):
@@ -88,6 +97,8 @@ class Engine:
         self.files = {}
         self.stats = Counter(dict(splits=0, merges=0, borrows=0, root_shrinks=0))
         self.reclaimed = 0
+        self.backups = 0
+        self.backup_seq = 0
         self.failed = False
         self.closed = False
         self.dirfd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY)
@@ -389,6 +400,105 @@ class Engine:
             self._collect()
             return dict(version=root.version, generation=root.generation)
 
+    def backup(self, target, *, deadline=float('inf')):
+        """Publish a standalone copy of one complete version into a new directory.
+
+        The snapshot is a root that was published before this call returns; the
+        target is materialised in a staging directory and atomically renamed, so
+        an absent final target never holds partial data. The writer lock is not
+        held: concurrent applies and compactions keep progressing while the
+        source generation stays referenced until the copy is durable.
+        """
+        if type(target) is not str or not target or '\0' in target:
+            raise Error('invalid_target')
+        raw = Path(target)
+        try:
+            destination = raw.resolve(strict=False)
+            parent = destination.parent
+            if not str(parent) or not parent.is_dir():
+                raise Error('invalid_target')
+            if destination == self.path or self.path in destination.parents:
+                raise Error('target_inside_source')
+            # Check the lexical entry as well as the resolved one: dangling symlinks
+            # and symlinks pointing inside the source are existing destinations.
+            if os.path.lexists(raw) or os.path.lexists(destination):
+                raise Error('target_exists')
+            if os.stat(parent).st_dev != os.stat(self.path).st_dev:
+                raise Error('cross_device_target')
+        except Error:
+            raise
+        except OSError as exc:
+            raise Error('invalid_target') from exc
+        with self.state:
+            self._check()
+            root = self.root
+            self.refs[root.generation] += 1
+            self.backups += 1
+            self.backup_seq += 1
+            token = self.backup_seq
+        published = False
+        staging = parent/f'.rmp-backup-{os.getpid()}-{token}'
+        try:
+            output = []
+
+            def copy(number):
+                if len(output) >= 1024:
+                    raise Error('backup_workspace')
+                deadline_check(deadline)
+                node = self._read(root.generation, number)
+                with self.state:
+                    self._check()
+                if node.level:
+                    node = Page(node.level, tuple((key, copy(child), weight)
+                                                  for key, child, weight in node.items))
+                new = len(output)+1
+                output.append(encode(new, node))
+                return new
+
+            page = copy(root.page) if root.page else 0
+            data = b''.join(output)
+            log = frame(root.version, root.version, 1, data, page, ())
+            backup_root = Root(1, root.version, page, len(output), len(log))
+            os.mkdir(staging)
+            pages_path, wal_path = staging/'g1.pages', staging/'g1.wal'
+            with wal_path.open('xb', buffering=0) as file:
+                append(file, log)
+                os.fsync(file.fileno())
+            with pages_path.open('xb', buffering=0) as file:
+                append(file, data)
+                os.fsync(file.fileno())
+            with (staging/'ROOT.tmp').open('xb', buffering=0) as file:
+                append(file, backup_root.encode())
+                os.fsync(file.fileno())
+            fsync_dir(staging)
+            self.hook('backup_before_root')
+            if os.path.lexists(destination):
+                raise Error('target_exists')
+            os.replace(staging/'ROOT.tmp', staging/'ROOT')
+            fsync_dir(staging)
+            try:
+                os.replace(staging, destination)
+            except OSError as exc:
+                # A racing non-directory entry at the destination is an explicit
+                # rejection rather than an indeterminate I/O failure.
+                if os.path.lexists(destination):
+                    raise Error('target_exists') from exc
+                raise
+            fsync_dir(parent)
+            published = True
+            self.hook('backup_durable')
+            return dict(version=root.version)
+        except Error:
+            raise
+        except OSError as exc:
+            raise Unknown('result_unknown') from exc
+        finally:
+            if not published:
+                shutil.rmtree(staging, ignore_errors=True)
+            with self.state:
+                self._unref(root.generation)
+                self.backups -= 1
+
     def _expire(self):
         now = time.monotonic()
         for token, (_, root, _, expiry) in list(self.views.items()):
@@ -516,7 +626,7 @@ class Engine:
         with self.writer, self.state:
             if self.closed:
                 return
-            if sum(self.refs.values()) != len(self.views):
+            if sum(self.refs.values()) != len(self.views) + self.backups:
                 raise Error('active_readers')
             self.closed = True
             self.views.clear()

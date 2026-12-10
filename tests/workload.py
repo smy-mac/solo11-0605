@@ -2,17 +2,24 @@
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
 import signal
 import subprocess
 import sys
+import threading
 import time
 
+from ranked_multiset_pages.service import receive, send
 from tests.storage_transport import StoragePeer
-from tests.support import PYTHON, ROOT, Peer, compare, dump, service, update, wait_until
+from tests.support import (PYTHON, ROOT, BackupPeer, Peer, compare, dump, service, update,
+                          wait_until)
 
 SEED = 20831
+BACKUP_VERSION = 65
+FINAL_VERSION = 97
+BACKUP_SPACE_CAP = 1572864
 ROLES = ('writer', 'old', 'fresh')
 
 
@@ -185,6 +192,229 @@ def mixed_round(home, spec, *, storage_only=False):
     assert server.rss is not None and server.rss > 0
     return dict(throughput=32/elapsed, seconds=elapsed, peak_rss_kib=server.rss,
                 service_pid=server.proc.pid, queries=samples)
+
+
+def _logical_size(path):
+    total = 0
+    for root, _, names in os.walk(path):
+        for name in names:
+            try:
+                total += (Path(root)/name).stat().st_size
+            except FileNotFoundError:
+                pass
+    return total
+
+
+def _backup_space(target):
+    """Sum of managed logical lengths owned by this backup: staging plus final tree."""
+    total = 0
+    if target.exists():
+        total += _logical_size(target)
+    for staging in target.parent.glob('.rmp-backup-*'):
+        if staging.is_dir():
+            total += _logical_size(staging)
+    return total
+
+
+class BackupSpaceSampler(threading.Thread):
+    def __init__(self, target):
+        super().__init__(daemon=True)
+        self.target = target
+        self.peak = 0
+        self.samples = 0
+        self.stop = threading.Event()
+
+    def run(self):
+        while not self.stop.wait(.002):
+            size = _backup_space(self.target)
+            self.samples += 1
+            if size > self.peak:
+                self.peak = size
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop.set()
+        self.join(5)
+
+
+def _rebuild_v65_table(spec):
+    table = {}
+    for key, delta in spec['initial']:
+        update(table, [[key, delta]])
+    return table
+
+
+def backup_round(home, spec):
+    """Seed to v65, start a paused online backup, then run the full mixed load."""
+    home.mkdir()
+    publish(home/'plan.json', spec)
+    target = home/'backup'
+    clients = []
+    # The fixture hook pauses inside the backup publication sequence.
+    with service(home/'service', home/'data', 'backup_before_root') as server:
+        port = server.ready()
+        with Peer(port) as control:
+            version = 0
+            for start in range(0, len(spec['initial']), 32):
+                result = control.call('apply', expected=version,
+                                      changes=spec['initial'][start:start+32])
+                version += 1
+                assert result['version'] == version
+            assert version == BACKUP_VERSION
+            assert control.call('status')['keys'] == 2050
+            sampler = BackupSpaceSampler(target)
+            answer = {}
+
+            def request_backup():
+                # Dedicated connection: a paused backup must not idle out the controller.
+                try:
+                    with BackupPeer(port) as peer:
+                        send(peer.sock, dict(op='backup', target=str(target)))
+                        answer['reply'] = receive(peer.sock, 180)
+                except BaseException as exc:
+                    answer['error'] = repr(exc)
+
+            (server.home/'arm-backup').touch()
+            backup_thread = threading.Thread(target=request_backup)
+            sampler.start()
+            backup_thread.start()
+            wait_until((server.home/'backup-barrier').exists)
+            assert not target.exists()
+            try:
+                for role in ROLES:
+                    args = [PYTHON, '-B', '-m', 'tests.workload', str(home), role, str(port)]
+                    out, err = home/f'{role}.stdout', home/f'{role}.stderr'
+                    with out.open('wb') as stdout, err.open('wb') as stderr:
+                        process = subprocess.Popen(args, cwd=ROOT, stdout=stdout, stderr=stderr)
+                    clients.append((process, args, out, err))
+
+                def completed(paths):
+                    for (process, args, _, _), path in zip(clients, paths):
+                        code = process.poll()
+                        assert code is None or (code == 0 and path.exists()), (args, code)
+                    return all(path.exists() for path in paths)
+
+                wait_until(lambda: completed([home/f'{role}-ready' for role in ROLES]))
+                started = time.monotonic()
+                for index in range(len(spec['waves'])):
+                    (home/f'go-{index}').touch()
+                    remaining = started+90-time.monotonic()
+                    wait_until(lambda: completed([home/f'{role}-{index}' for role in ROLES]),
+                               remaining)
+                elapsed = time.monotonic()-started
+                assert 0 < elapsed <= 90
+                # The old view still spans both compactions; backup stays paused.
+                held = control.call('status')
+                assert held['generation'] == 3 and held['pending_bytes'] > 0
+                assert held['version'] == FINAL_VERSION
+                assert not target.exists()
+                (home/'finish').touch()
+                for process, args, _, _ in clients:
+                    assert process.wait(timeout=5) == 0, args
+                (server.home/'resume').touch()
+                backup_thread.join(30)
+                assert 'error' not in answer, answer
+                assert answer['reply'] == dict(ok=True, version=BACKUP_VERSION)
+            finally:
+                sampler.stop.set()
+                sampler.join(5)
+                for process, args, out, err in clients:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait(timeout=5)
+                    print('client', args, 'pid', process.pid, 'exit', process.returncode,
+                          flush=True)
+                    for label, path in [('stdout', out), ('stderr', err)]:
+                        print(f'[{label}]', flush=True)
+                        print(path.read_text(errors='replace'), end='', flush=True)
+            wait_until(lambda: control.call('status')['pending_bytes'] == 0)
+            samples = verify(home, spec)
+            assert not list(target.parent.glob('.rmp-backup-*'))
+            assert sorted(p.name for p in target.iterdir()) == ['ROOT', 'g1.pages', 'g1.wal']
+            # Source keeps accepting durable batches after the backup completed.
+            nxt = control.call('apply', expected=FINAL_VERSION, changes=[[-(1<<63), 1]])
+            assert nxt['version'] == FINAL_VERSION+1
+            readback = control.call('pin')
+            assert readback['version'] == FINAL_VERSION+1
+        assert server.reap(signal.SIGTERM) == 0
+    assert server.rss is not None and server.rss > 0
+    return dict(throughput=32/elapsed, seconds=elapsed, peak_rss_kib=server.rss,
+                service_pid=server.proc.pid, queries=samples, backup_space_peak=sampler.peak,
+                backup_space_samples=sampler.samples, backup_version=BACKUP_VERSION,
+                space_cap=BACKUP_SPACE_CAP)
+
+
+def verify_backup(home, target, spec):
+    """Open the backup with the stock serve entry and cross-check it independently."""
+    home = Path(home)
+    home.mkdir(parents=True, exist_ok=True)
+    table = _rebuild_v65_table(spec)
+    rows = sorted(table.items())
+    total = sum(table.values())
+    low, high = -(1<<63), (1<<63)-1
+    with service(home/'open', target) as server:
+        port = server.ready()
+        with Peer(port) as peer:
+            pin = peer.call('pin')
+            assert pin['version'] == BACKUP_VERSION and pin['total'] == total
+            handle = pin['handle']
+            # Integer endpoints: rank boundaries and endpoint selections.
+            assert peer.call('rank', handle=handle, x=low)['rank'] == 0
+            right_rank = peer.call('rank', handle=handle, x=high)['rank']
+            assert right_rank + table.get(high, 0) == total
+            compare(peer.call('select', handle=handle, i=0), table, BACKUP_VERSION,
+                    'select', {'i': 0})
+            compare(peer.call('select', handle=handle, i=total-1), table, BACKUP_VERSION,
+                    'select', {'i': total-1})
+            # Full pagination, following every page boundary.
+            paginated, after = [], None
+            while True:
+                request = {'handle': handle, 'limit': 37}
+                if after is not None:
+                    request['after'] = after
+                page = peer.call('scan', **request)
+                paginated.extend(page['items'])
+                if not page['has_more']:
+                    # The terminal page carries its last key but no continuation cursor.
+                    assert page['after'] == (paginated[-1][0] if paginated else None)
+                    break
+                # Cross-page adjacent keys: the next page starts right after the cursor.
+                assert page['after'] == paginated[-1][0]
+                after = page['after']
+            assert [tuple(item) for item in paginated] == rows
+            # Duplicate-key rank positions: each key owns one contiguous slot run.
+            offset = 0
+            for key, count in rows:
+                assert peer.call('rank', handle=handle, x=key)['rank'] == offset
+                first = peer.call('select', handle=handle, i=offset)
+                last = peer.call('select', handle=handle, i=offset+count-1)
+                assert (first['key'], first['first'], last['key']) == (key, offset, key)
+                compare(peer.call('neighbors', handle=handle, x=key), table, BACKUP_VERSION,
+                        'neighbors', {'x': key})
+                offset += count
+            assert offset == total
+            # A fresh delta batch durably advances the backup to v66.
+            changes = [[low, 5], [rows[0][0], -1], [high, 2]]
+            updated = table.copy()
+            update(updated, changes)
+            answer = peer.call('apply', expected=BACKUP_VERSION, changes=changes)
+            assert answer == dict(version=BACKUP_VERSION+1, total=sum(updated.values()))
+    # Restart the backup: the v66 batch must read back from disk.
+    with service(home/'reopen', target) as server:
+        with Peer(server.ready()) as peer:
+            status = peer.call('status')
+            assert (status['version'], status['total'], status['keys']) == (
+                BACKUP_VERSION+1, sum(updated.values()), len(updated))
+            pinned = peer.call('pin')
+            assert pinned['version'] == BACKUP_VERSION+1
+            for op, params in [('rank', {'x': low}), ('neighbors', {'x': rows[0][0]}),
+                               ('scan', {'limit': 19})]:
+                compare(peer.call(op, handle=pinned['handle'], **params), updated,
+                        BACKUP_VERSION+1, op, params)
+    return updated
 
 
 if __name__ == '__main__':

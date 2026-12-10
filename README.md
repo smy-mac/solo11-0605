@@ -46,13 +46,39 @@ kill -TERM "$server"; wait "$server"
 
 固定视图仍返回 `[-3,2]` 和 `[7,4]`。重启后 `status` 中的版本为 2，物理代为 2，接下来的增量将版本推进到 3。
 
+## 在线备份与从备份启动
+
+源库保持在线时，用 `backup` 在同一文件系统上选一个尚不存在的目录。回复中的 `version` 是备份内容对应的完整已发布版本；备份在独立暂存目录内成型后再原子替换到目标，因此目标要么不存在、要么是一份完整可打开的库，备份期间源库的写入、查询和重整照常进行。
+
+```bash
+work=$(mktemp -d)
+python3 -B -m ranked_multiset_pages serve --dir "$work/data" --port 0 >"$work/ready" 2>&1 &
+server=$!
+while [ ! -s "$work/ready" ]; do sleep .1; done
+port=$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1]))["port"])' "$work/ready")
+python3 -B -m ranked_multiset_pages client --port "$port" <<JSON
+{"op":"apply","expected":0,"changes":[[3,2],[7,4]]}
+{"op":"backup","target":"$work/backup"}
+JSON
+# 目标已存在时明确拒绝，目录内容保持不变
+python3 -B -m ranked_multiset_pages client --port "$port" <<JSON
+{"op":"backup","target":"$work/backup"}
+JSON
+kill -TERM "$server"; wait "$server"
+# 源目录不可用时，用同一个 serve 入口直接打开备份目录继续服务
+python3 -B -m ranked_multiset_pages serve --dir "$work/backup" --port 0
+```
+
+错误码包括 `invalid_target`（参数不是非空字符串、父目录缺失）、`target_exists`（目标或其符号链接已存在）、`target_inside_source`（目标落在源目录内）和 `cross_device_target`（与源库不在同一文件系统）。
+
 ## 接口
 
-服务只在 `127.0.0.1` 监听。网络消息以 4 字节大端无符号长度标记 UTF-8 JSON 对象，CLI 则逐行读写 JSON。回复包含 `ok`，错误回复含 `error`。`result_unknown` 表示需通过 `status` 和固定视图核对提交，CLI 不会自动重投。使用 `Engine` 可在同一进程直接调用 `apply(expected, changes)`、`compact()`、`status()`、`pin(owner)`、`read(owner, op, request)`、`release(owner, handle)`、`disconnect(owner)` 和 `close()`。`owner` 使用对象身份区分调用方，推荐用上下文管理器关闭引擎。
+服务只在 `127.0.0.1` 监听。网络消息以 4 字节大端无符号长度标记 UTF-8 JSON 对象，CLI 则逐行读写 JSON。回复包含 `ok`，错误回复含 `error`。`result_unknown` 表示需通过 `status` 和固定视图核对提交，CLI 不会自动重投。使用 `Engine` 可在同一进程直接调用 `apply(expected, changes)`、`compact()`、`backup(target)`、`status()`、`pin(owner)`、`read(owner, op, request)`、`release(owner, handle)`、`disconnect(owner)` 和 `close()`。`owner` 使用对象身份区分调用方，推荐用上下文管理器关闭引擎。
 
 | 操作 | 参数与结果 |
 | --- | --- |
 | `apply` | `expected` 和 1–32 项 `changes`。按顺序应用非零增量，任一步越界、版本冲突或配额不足时整批拒绝。合法抵消批也递增版本。 |
+| `backup` | `target` 为同一文件系统上尚不存在的目标目录。在连接线程内联执行，不占写入槽、不受五秒读期限约束；抓取请求开始后某个完整已发布版本，经独立暂存目录原子发布，成功返回该逻辑 `version`。目标已存在（含悬空符号链接）、位于源目录内或跨文件系统时明确拒绝并保留现场。 |
 | `pin` / `release` | `pin` 返回 `handle`、`version`、`total`。`release` 传 `handle`。句柄限当前连接，超时及断连会释放。 |
 | `rank` | `handle`、`x`。返回严格小于 `x` 的总重数 `rank`。 |
 | `select` | `handle`、`i`。返回零基序号所在的 `key`、`count`、该键的起点 `first`。 |

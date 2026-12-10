@@ -56,6 +56,16 @@ class Peer:
         self.sock.close()
 
 
+class BackupPeer(Peer):
+    """A backup may stay paused across a full mixed run; allow a long idle gap."""
+
+    def raw(self, op, **params):
+        send(self.sock, dict(op=op, **params))
+        response = receive(self.sock, 180)
+        assert response is not None, op
+        return response
+
+
 class Service:
     def __init__(self, home, data, phase=None, *, storage_only=False):
         self.home = Path(home)

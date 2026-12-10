@@ -12,14 +12,26 @@ from tests.storage_transport import run
 def main(directory, home, phase, transport):
     home = Path(home)
 
-    def pause():
-        (home/'barrier').touch()
+    def pause(name):
+        (home/name).touch()
         while not (home/'resume').exists():
             time.sleep(.005)
 
     def hook(current):
-        if current == phase and (home/'arm').exists():
-            pause()
+        if current != phase:
+            return
+        if phase.startswith('backup'):
+            # One-shot private gate: the backup runs on a connection thread without
+            # a writer supervision guard, so a long pause never trips write deadlines
+            # and never shares a barrier file with apply/compact publications.
+            gate = home/'arm-backup'
+            if gate.exists():
+                gate.unlink()
+                pause('backup-barrier' if phase == 'backup_before_root'
+                      else 'backup-durable-barrier')
+        elif (home/'arm').exists():
+            pause('barrier')
+
 
     if phase == 'read':
         original = Engine._read
@@ -27,7 +39,7 @@ def main(directory, home, phase, transport):
         def read(self, generation, number, metrics=None):
             if (metrics is not None and (home/'arm').exists()
                     and threading.current_thread().name != 'MainThread'):
-                pause()
+                pause('barrier')
             return original(self, generation, number, metrics)
 
         Engine._read = read

@@ -21,7 +21,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from tests.workload import SEED, input_digest, mixed_round, plan
+from tests.workload import (BACKUP_SPACE_CAP, SEED, backup_round, input_digest, mixed_round,
+                           plan, verify_backup)
 
 
 def text(path):
@@ -93,6 +94,40 @@ def trials(home, spec, out, *, storage_only=False):
             break
 
 
+def backup_trials(home, spec, out):
+    home.mkdir()
+    for number in range(4):
+        round_home = home/f'r{number}'
+
+        def run_one():
+            result = backup_round(round_home, spec)
+            verify_backup(round_home/'verify', round_home/'backup', spec)
+            return result
+
+        result, logs = capture(run_one)
+        entry = dict(warmup=number == 0, result=result, **logs)
+        if result is not None:
+            entry['space_requirement_met'] = result['backup_space_peak'] <= BACKUP_SPACE_CAP
+        out.append(entry)
+        if logs['interrupted']:
+            raise KeyboardInterrupt('backup trial interrupted')
+        if result is None:
+            break
+
+
+def backup_metrics(runs):
+    if len(runs) != 4 or any(run['result'] is None for run in runs):
+        return []
+    formal = [run['result'] for run in runs[1:]]
+    assert all(run['backup_version'] == 65 for run in formal)
+    assert all(run['backup_space_peak'] <= BACKUP_SPACE_CAP for run in formal)
+    peak = max(run['backup_space_peak'] for run in formal)
+    return [dict(name='backup_space_peak', value=peak, unit='bytes'),
+            dict(name='backup_space_cap', value=BACKUP_SPACE_CAP, unit='bytes'),
+            dict(name='backup_throughput',
+                 value=statistics.median(r['throughput'] for r in formal), unit='batches/s')]
+
+
 def metrics(runs):
     if len(runs) != 4 or any(run['result'] is None for run in runs):
         return []
@@ -123,7 +158,9 @@ def main():
     report = dict(kind='systems-baseline-v1', command=['python3', '-B', 'tools/verify_baseline.py'],
                   workload=dict(records=32, concurrency=3, warmup=1, repetitions=3, seed=SEED,
                                 preloaded_keys=len(spec['initial']), input_sha256=input_digest(spec),
-                                queries_per_round=64, compactions_per_round=2),
+                                queries_per_round=64, compactions_per_round=2,
+                                backup_version=65, final_version=97,
+                                backup_space_cap_bytes=BACKUP_SPACE_CAP),
                   checks=[], measurements=[], logs={}, environment=environment(),
                   rss_scope='direct wait4 of each complete formal service PID; max across measured rounds; '
                             'Linux KiB, Darwin bytes divided by 1024')
@@ -133,7 +170,7 @@ def main():
         checks.append(dict(name=name, passed=bool(passed)))
 
     signal.signal(signal.SIGALRM, suite_deadline)
-    signal.alarm(600)
+    signal.alarm(1200)
     try:
         assert __debug__, 'Python assertions must be enabled'
         with tempfile.TemporaryDirectory(prefix='rmp-') as directory:
@@ -154,6 +191,12 @@ def main():
             trials(home/'tcp', spec, report['rounds'])
             report['measurements'] = metrics(report['rounds'])
             check('mixed IPv4 oracle, reclamation and wait4 RSS', bool(report['measurements']))
+            report['backup_rounds'] = []
+            backup_trials(home/'backup', spec, report['backup_rounds'])
+            backup_runs = backup_metrics(report['backup_rounds'])
+            report['backup_measurements'] = backup_runs
+            check('online backup: paused v65 snapshot across 8 waves, independent pagination, '
+                  'v66 reopen and 1572864-byte space cap', bool(backup_runs))
             if not probe['passed']:
                 runs = []
                 report['supplemental'] = dict(transport='test-only file mailbox to real engine subprocess',

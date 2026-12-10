@@ -225,6 +225,15 @@ def serve(directory, port, *, engine_options=None):
                         op = req.get('op')
                         if op in ('apply', 'compact'):
                             answer = writer.submit(req)
+                        elif op == 'backup':
+                            # Long-lived online copy: runs on the connection thread
+                            # without taking the writer slot or the read deadline.
+                            try:
+                                answer = dict(ok=True, **engine.backup(req.get('target')))
+                            except (Error, Unknown) as exc:
+                                answer = error(exc)
+                            except OSError:
+                                answer = error('read_error')
                         else:
                             deadline = time.monotonic()+5
                             # Cooperative query deadline plus an escape for stalled system calls.
