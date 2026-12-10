@@ -79,6 +79,8 @@ class Engine:
         self.hook = hook or (lambda phase: None)
         self.writer = threading.Lock()
         self.state = threading.Lock()
+        self.compact_lock = threading.Lock()
+        self.compacting = False
         self.cache_lock = threading.Lock()
         self.cache = OrderedDict()
         self.refs = Counter()
@@ -279,6 +281,9 @@ class Engine:
                 os.fsync(file.fileno())
             if eligible:
                 self.hook(phase+'_before_root')
+                if new:
+                    # ROOT.tmp still exists alongside both generations here.
+                    self.hook('publish_temp_present')
             os.replace(temp, self.path/'ROOT')
             os.fsync(self.dirfd)
             if eligible:
@@ -357,37 +362,66 @@ class Engine:
             self._publish(root, total, keys, height, edit.changes)
             return dict(version=root.version, total=total)
 
+    def compact_busy(self):
+        with self.compact_lock:
+            return self.compacting
+
     def compact(self, *, deadline=float('inf')):
-        with self.writer:
+        with self.compact_lock:
             self._check()
             deadline_check(deadline)
-            old = self.root
-            if old.generation == LIMIT:
+            if self.root.generation == LIMIT:
                 raise Error('generation_exhausted')
-            output = []
+            self.compacting = True
+            try:
+                base = self.root
 
-            def copy(number):
-                if len(output) >= 1024:
-                    raise Error('compact_workspace')
+                def snapshot(generation, number):
+                    output = []
+
+                    def copy(number):
+                        if len(output) >= 1024:
+                            raise Error('compact_workspace')
+                        deadline_check(deadline)
+                        node = self._read(generation, number)
+                        if node.level:
+                            node = Page(node.level, tuple((key, copy(child), weight)
+                                                          for key, child, weight in node.items))
+                        new = len(output)+1
+                        output.append(encode(new, node))
+                        return new
+
+                    return (copy(number) if number else 0), b''.join(output)
+
+                # Preparation: ordinary applies keep committing to the old
+                # generation while its reachable pages are copied in memory.
+                staged_page, staged_data = snapshot(base.generation, base.page)
+                self.hook('compact_prepared')
                 deadline_check(deadline)
-                node = self._read(old.generation, number)
-                if node.level:
-                    node = Page(node.level, tuple((key, copy(child), weight)
-                                                  for key, child, weight in node.items))
-                new = len(output)+1
-                output.append(encode(new, node))
-                return new
 
-            page = copy(old.page) if old.page else 0
-            data = b''.join(output)
-            log = frame(old.version, old.version, 1, data, page, ())
-            root = Root(old.generation+1, old.version, page, len(output), len(log))
-            self._budget(root, data, log, True, self.capacity)
-            deadline_check(deadline)
-            self._commit(root, data, log, True, True)
-            self._publish(root, self.total, self.keys, self.height)
-            self._collect()
-            return dict(version=root.version, generation=root.generation)
+                # Exclusive switch: no apply can publish while the new
+                # generation is built and the authoritative root is replaced.
+                with self.writer:
+                    self._check()
+                    deadline_check(deadline)
+                    old = self.root
+                    if old.version == base.version:
+                        page, data = staged_page, staged_data
+                    else:
+                        # Batches landed during preparation: re-copy the
+                        # current tree so the new generation contains them.
+                        page, data = snapshot(old.generation, old.page)
+                    log = frame(old.version, old.version, 1, data, page, ())
+                    root = Root(old.generation+1, old.version, page, len(data)//SIZE, len(log))
+                    self._budget(root, data, log, True, self.capacity)
+                    deadline_check(deadline)
+                    self._commit(root, data, log, True, True)
+                    self._publish(root, self.total, self.keys, self.height)
+                    self._collect()
+                    return dict(version=root.version, generation=root.generation)
+            finally:
+                with self.state:
+                    self.compacting = False
 
     def _expire(self):
         now = time.monotonic()

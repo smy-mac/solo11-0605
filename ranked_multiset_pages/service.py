@@ -83,10 +83,26 @@ class Writer(threading.Thread):
         self.condition = threading.Condition()
         self.queue = deque()
         self.active = False
+        self.compact = None
         self.stopping = False
 
     def submit(self, request):
         now = time.monotonic()
+        if request['op'] == 'compact':
+            with self.condition:
+                if self.stopping:
+                    return error('unavailable')
+                if self.compact is not None:
+                    # A compaction is already in flight; never cancel it.
+                    return error('busy')
+                job = Job(request, now+5, now+15)
+                self.compact = job
+                thread = threading.Thread(target=self._run_compact, args=(job,),
+                                          name='compact', daemon=True)
+                thread.start()
+            if not job.done.wait(max(0, job.response_until-time.monotonic())):
+                return error('result_unknown')
+            return job.result
         job = Job(request, now+5, now+15)
         with self.condition:
             # A scheduled job plus a backup are permitted even before the worker wakes.
@@ -113,7 +129,31 @@ class Writer(threading.Thread):
                 job = self.queue.popleft()
                 job.result = error('unavailable')
                 job.done.set()
+            compact = self.compact
             self.condition.notify_all()
+        if compact is not None:
+            # Let an in-flight durable publication finish before the engine closes.
+            compact.done.wait(9)
+            return compact.done.is_set()
+        return True
+
+    def _run_compact(self, job):
+        try:
+            self.guard.set(('compact',), max(.1, job.response_until-time.monotonic()+1))
+            out = self.engine.compact(deadline=job.response_until)
+            job.result = dict(ok=True, **out)
+        except Error as exc:
+            job.result = error(exc)
+        except Exception:
+            with self.engine.state:
+                self.engine.failed = True
+            job.result = error('result_unknown')
+        finally:
+            self.guard.clear(('compact',))
+            with self.condition:
+                self.compact = None
+                job.done.set()
+                self.condition.notify_all()
 
     def run(self):
         while True:
@@ -143,10 +183,8 @@ class Writer(threading.Thread):
             try:
                 self.guard.set(self, max(.1, job.response_until-time.monotonic()+1))
                 req = job.request
-                if req['op'] == 'apply':
-                    out = self.engine.apply(req.get('expected'), req.get('changes'), deadline=job.response_until)
-                else:
-                    out = self.engine.compact(deadline=job.response_until)
+                out = self.engine.apply(req.get('expected'), req.get('changes'),
+                                        deadline=job.response_until)
                 job.result = dict(ok=True, **out)
             except Error as exc:
                 job.result = error(exc)
@@ -290,8 +328,9 @@ def serve(directory, port, *, engine_options=None):
     finally:
         guard.set('shutdown', 9.8)
         stopping.set()
+        compact_finished = True
         if writer:
-            writer.stop()
+            compact_finished = writer.stop()
         with peer_lock:
             closing = list(peers.items())
         for sock, _ in closing:
@@ -303,7 +342,7 @@ def serve(directory, port, *, engine_options=None):
             thread.join()
         if writer:
             writer.join()
-        if engine:
+        if engine and compact_finished:
             engine.close()
         for sig, handler in old_signals.items():
             signal.signal(sig, handler)

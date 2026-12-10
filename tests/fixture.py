@@ -9,17 +9,27 @@ from ranked_multiset_pages.store import Engine
 from tests.storage_transport import run
 
 
+def directory_bytes(directory):
+    return sum(path.stat().st_size for path in Path(directory).iterdir())
+
+
 def main(directory, home, phase, transport):
     home = Path(home)
+    phases = set(phase.split(','))
 
-    def pause():
+    def pause(current):
         (home/'barrier').touch()
-        while not (home/'resume').exists():
+        generic = home/'resume'
+        specific = home/f'resume-{current}'
+        while not generic.exists() and not specific.exists():
             time.sleep(.005)
 
     def hook(current):
-        if current == phase and (home/'arm').exists():
-            pause()
+        if current == 'publish_temp_present':
+            # Deterministic sample while ROOT.tmp exists beside both gens.
+            (home/'peak-probe').write_text(str(directory_bytes(directory)))
+        if current in phases and (home/'arm').exists():
+            pause(current)
 
     if phase == 'read':
         original = Engine._read
@@ -27,7 +37,7 @@ def main(directory, home, phase, transport):
         def read(self, generation, number, metrics=None):
             if (metrics is not None and (home/'arm').exists()
                     and threading.current_thread().name != 'MainThread'):
-                pause()
+                pause('read')
             return original(self, generation, number, metrics)
 
         Engine._read = read

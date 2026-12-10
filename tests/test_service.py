@@ -6,6 +6,7 @@ import signal
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -234,10 +235,6 @@ class ServiceTests(unittest.TestCase):
                 send(active.sock, dict(op='apply', expected=1, changes=[[40, 3]]))
                 wait_until((process.home/'barrier').exists)
                 send(queued.sock, dict(op='apply', expected=2, changes=[[99, 1]]))
-                time.sleep(.1)
-                self.assertEqual(extra.raw('compact')['error'], 'busy')
-                self.assertEqual(receive(queued.sock, 6)['error'], 'queue_timeout')
-                send(queued.sock, dict(op='apply', expected=2, changes=[[98, 1]]))
                 time.sleep(.1)
                 start = time.monotonic()
                 os.kill(process.proc.pid, signal.SIGTERM)

@@ -29,12 +29,58 @@ class ProtocolTests(unittest.TestCase):
         value = b'{"op":"status"}'
         self.assertEqual(receive(Stream(LENGTH.pack(len(value))+value)), {'op': 'status'})
 
+    def test_compact_in_flight_rejects_extra_compaction(self):
+        compact_started = threading.Event()
+        compact_resume = threading.Event()
+
+        class Sink:
+            _state = threading.Lock()
+
+            @property
+            def state(self):
+                return self._state
+
+            def compact(self, *, deadline):
+                compact_started.set()
+                compact_resume.wait(5)
+                return {'version': 1, 'generation': 2}
+
+            def maintain(self):
+                pass
+
+        writer = Writer(Sink(), Supervision())
+        results = {}
+        writer.start()
+        compact = threading.Thread(target=lambda: results.setdefault(
+            'compact', writer.submit({'op': 'compact'})))
+        try:
+            compact.start()
+            self.assertTrue(compact_started.wait(2))
+            wait_until(lambda: writer.compact is not None, 2)
+            # The extra request is rejected immediately and never cancels
+            # the compaction already in flight.
+            self.assertEqual(writer.submit({'op': 'compact'}), {'ok': False, 'error': 'busy'})
+            self.assertIsNotNone(writer.compact)
+        finally:
+            compact_resume.set()
+            writer.stop()
+            compact.join(2)
+            writer.join(2)
+        self.assertFalse(writer.is_alive())
+        self.assertEqual(results['compact'], {'ok': True, 'version': 1, 'generation': 2})
+
     def test_stop_cancels_queued_writer(self):
         started = threading.Event()
         resume = threading.Event()
         calls = []
 
         class Sink:
+            _state = threading.Lock()
+
+            @property
+            def state(self):
+                return self._state
+
             def apply(self, expected, changes, *, deadline):
                 calls.append(expected)
                 started.set()
@@ -58,11 +104,10 @@ class ProtocolTests(unittest.TestCase):
             self.assertTrue(started.wait(2))
             queued.start()
             wait_until(lambda: len(writer.queue) == 1, 2)
-            self.assertEqual(writer.submit({'op':'compact'}), {'ok':False, 'error':'busy'})
             writer.stop()
             queued.join(2)
             self.assertFalse(queued.is_alive())
-            self.assertEqual(results['queued'], {'ok':False, 'error':'unavailable'})
+            self.assertEqual(results['queued'], {'ok': False, 'error': 'unavailable'})
         finally:
             writer.stop()
             resume.set()
@@ -72,4 +117,4 @@ class ProtocolTests(unittest.TestCase):
             writer.join(2)
         self.assertFalse(writer.is_alive())
         self.assertEqual(calls, [1])
-        self.assertEqual(results['active'], {'ok':True, 'version':2})
+        self.assertEqual(results['active'], {'ok': True, 'version': 2})
