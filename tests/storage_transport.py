@@ -68,11 +68,23 @@ def run(directory, home, hook):
                 with owner_lock:
                     owner = owners.setdefault(token, object())
                 try:
-                    op = req['op']
+                    aliases = {'claim_batch': 'claim', 'pending': 'batch', 'batch_get': 'batch',
+                               'settle_batch': 'settle', 'return_batch': 'return'}
+                    op = aliases.get(req['op'], req['op'])
+                    bid = req.get('batch') if req.get('batch') is not None else req.get(
+                        'batch_id', req.get('id'))
                     if op == 'apply':
                         output = engine.apply(req.get('expected'), req.get('changes'))
                     elif op == 'compact':
                         output = engine.compact()
+                    elif op == 'claim':
+                        output = engine.claim(req.get('expected'), req.get('start'), req.get('count'))
+                    elif op == 'settle':
+                        output = engine.settle_batch(bid)
+                    elif op == 'return':
+                        output = engine.return_batch(bid)
+                    elif op == 'batch':
+                        output = engine.batch_view()
                     elif op == 'pin':
                         output = engine.pin(owner)
                     elif op == 'release':

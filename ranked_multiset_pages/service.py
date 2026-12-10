@@ -15,6 +15,28 @@ from .tree import Error
 FRAME_LIMIT = 65536
 LENGTH = struct.Struct('!I')
 
+# Accepted alternative spellings for the claim-batch operations; canonical
+# names are claim / batch / settle / return (see README).
+OP_ALIASES = {
+    'claim_batch': 'claim',
+    'pending': 'batch',
+    'batch_get': 'batch',
+    'settle_batch': 'settle',
+    'return_batch': 'return',
+}
+
+
+def canonical_op(op):
+    return OP_ALIASES.get(op, op)
+
+
+def batch_id_of(req):
+    for key in ('batch', 'batch_id', 'id'):
+        value = req.get(key)
+        if value is not None:
+            return value
+    return None
+
 
 def reject_constant(value):
     raise ValueError(f'invalid JSON constant: {value}')
@@ -145,8 +167,17 @@ class Writer(threading.Thread):
                 req = job.request
                 if req['op'] == 'apply':
                     out = self.engine.apply(req.get('expected'), req.get('changes'), deadline=job.response_until)
-                else:
+                elif req['op'] == 'compact':
                     out = self.engine.compact(deadline=job.response_until)
+                elif req['op'] == 'claim':
+                    out = self.engine.claim(req.get('expected'), req.get('start'), req.get('count'),
+                                            deadline=job.response_until)
+                elif req['op'] == 'settle':
+                    out = self.engine.settle_batch(batch_id_of(req), deadline=job.response_until)
+                elif req['op'] == 'return':
+                    out = self.engine.return_batch(batch_id_of(req), deadline=job.response_until)
+                else:
+                    raise Error('invalid_operation')
                 job.result = dict(ok=True, **out)
             except Error as exc:
                 job.result = error(exc)
@@ -222,8 +253,10 @@ def serve(directory, port, *, engine_options=None):
                     if req is None:
                         return
                     try:
-                        op = req.get('op')
-                        if op in ('apply', 'compact'):
+                        op = canonical_op(req.get('op'))
+                        if op != req.get('op'):
+                            req['op'] = op
+                        if op in ('apply', 'compact', 'claim', 'settle', 'return'):
                             answer = writer.submit(req)
                         else:
                             deadline = time.monotonic()+5
@@ -236,6 +269,8 @@ def serve(directory, port, *, engine_options=None):
                                     out = engine.release(owner, req.get('handle'))
                                 elif op == 'status':
                                     out = engine.status()
+                                elif op == 'batch':
+                                    out = engine.batch_view()
                                 elif op in ('rank', 'select', 'neighbors', 'scan'):
                                     out = engine.read(owner, op, req, deadline=deadline)
                                 else:

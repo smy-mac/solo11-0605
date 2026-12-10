@@ -239,6 +239,72 @@ def query(read, root, op, request, total):
     raise Error('invalid_operation')
 
 
+def blocks(read, root):
+    """Yield ``(key, multiplicity, first_ordinal)`` for every leaf block in key order."""
+    if not root:
+        return
+    number, path = root, []
+    page = read(number)
+    while page.level:
+        path.append((page, 0))
+        page = read(page.items[0][1])
+    offset = 0
+    items = page.items
+    index = 0
+    while True:
+        while 0 <= index < len(items):
+            key, count = items[index]
+            yield key, count, offset
+            offset += count
+            index += 1
+        while path:
+            parent, pos = path.pop()
+            pos += 1
+            if 0 <= pos < len(parent.items):
+                path.append((parent, pos))
+                page = read(parent.items[pos][1])
+                while page.level:
+                    path.append((page, 0))
+                    page = read(page.items[0][1])
+                items = page.items
+                index = 0
+                break
+        else:
+            return
+
+
+def claim_range(read, root, start, count, total, max_keys=32):
+    """Return ``((key, taken), ...)`` covering ordinals ``[start, start+count)``.
+
+    Ordinals expand each key's multiplicity in ascending key order; a requested
+    endpoint may fall inside one key's block.  Raises ``claim_bounds`` when the
+    range is not fully inside the expanded multiset and ``claim_keys_limit``
+    when more than ``max_keys`` distinct keys intersect the range.
+    """
+    if type(start) is not int or type(count) is not int or start < 0 or count <= 0:
+        raise Error('claim_bounds')
+    end = start + count
+    if end > total:
+        raise Error('claim_bounds')
+    rows = []
+    taken_total = 0
+    for key, block_count, first in blocks(read, root):
+        block_end = first + block_count
+        if block_end <= start:
+            continue
+        if first >= end:
+            break
+        take = min(end, block_end) - max(start, first)
+        if take > 0:
+            rows.append((key, take))
+            taken_total += take
+            if len(rows) > max_keys:
+                raise Error('claim_keys_limit')
+    if taken_total != count:
+        raise Error('claim_bounds')
+    return tuple(rows)
+
+
 def deadline_check(deadline):
     if time.monotonic() >= deadline:
         raise Error('timeout')
